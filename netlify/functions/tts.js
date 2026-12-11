@@ -29,7 +29,11 @@ exports.handler = async (event) => {
       body: JSON.stringify({ text, model_id: process.env.ELEVENLABS_MODEL || 'eleven_multilingual_v2' })
     });
   } catch (e) { return out(502, { error: 'Could not reach ElevenLabs' }); }
-  if (!r.ok) return out(r.status === 429 ? 429 : 502, { error: 'ElevenLabs HTTP ' + r.status });
+  if (!r.ok) {
+    const why = { 401: 'ElevenLabs rejected the API key.', 402: 'This voice needs a paid ElevenLabs plan. Pick a voice from your own account.', 403: 'ElevenLabs refused this request (plan or permission).', 404: 'That voice was not found in your ElevenLabs account.', 422: 'ElevenLabs could not read this text or voice.', 429: 'ElevenLabs rate limit or quota reached. Wait and try again.' }[r.status];
+    return out(r.status === 429 ? 429 : 502, { error: why || 'ElevenLabs HTTP ' + r.status });
+  }
   const buf = Buffer.from(await r.arrayBuffer());
   return { statusCode: 200, isBase64Encoded: true, headers: { 'content-type': 'audio/mpeg', 'cache-control': 'no-store' }, body: buf.toString('base64') };
 };
+  
