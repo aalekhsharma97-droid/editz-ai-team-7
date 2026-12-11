@@ -1,6 +1,6 @@
-// OpenRouter FREE-models proxy. Key lives only in the Netlify variable OPENROUTER_API_KEY.
-// The model is chosen here on the server and is always free: "openrouter/free" first,
-// then explicit ":free" models whose listed price is zero. Paid models are never used.
+// AI brain proxy: Gemini first (GEMINI_API_KEY), then OpenRouter FREE models (OPENROUTER_API_KEY).
+// Keys live only in Netlify environment variables. OpenRouter is used only with "openrouter/free"
+// or explicit ":free" models whose listed prices are all zero. Paid OpenRouter models are never used.
 const crypto = require('crypto');
 const H = { 'content-type': 'application/json', 'cache-control': 'no-store' };
 const out = (c, o) => ({ statusCode: c, headers: H, body: JSON.stringify(o) });
@@ -50,39 +50,69 @@ function extract(text) {
   return null;
 }
 
-async function attemptOnce(attempt, prompt, key, ms) {
-  // attempt 0 = the free router; attempts 1 and 2 = explicit free models with zero price
-  let model = 'openrouter/free';
-  if (attempt > 0) {
-    const list = await freeModels();
-    if (list.length < attempt) return { status: 502, body: { error: 'No other free model is available right now.', retry: false } };
-    model = list[attempt - 1].id;
-  }
+const clean = (replies) => (Array.isArray(replies) ? replies : []).filter(x => x && typeof x.agent === 'string' && typeof x.text === 'string' && x.text.trim());
+
+async function post(url, headers, body, ms) {
   const ctl = new AbortController();
   const to = setTimeout(() => ctl.abort(), ms);
+  try { return await fetch(url, { method: 'POST', signal: ctl.signal, headers, body: JSON.stringify(body) }); }
+  finally { clearTimeout(to); }
+}
+
+async function callGemini(prompt, ms) {
+  const model = process.env.GEMINI_MODEL || 'gemini-flash-latest';
   let r;
   try {
-    r = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-      method: 'POST',
-      signal: ctl.signal,
-      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + key, 'x-title': 'Editz AI Team' },
-      body: JSON.stringify({ model, messages: [{ role: 'user', content: prompt }], temperature: 0.7, max_tokens: 600 })
-    });
-  } catch (e) {
-    return { status: 502, body: { error: 'The free model was too slow or unreachable.', retry: true } };
-  } finally { clearTimeout(to); }
+    r = await post('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent',
+      { 'content-type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY },
+      { contents: [{ role: 'user', parts: [{ text: prompt }] }], generationConfig: { responseMimeType: 'application/json', temperature: 0.7, maxOutputTokens: 1024 } }, ms);
+  } catch (e) { return { status: 502, body: { error: 'Gemini was too slow or unreachable.', retry: true } }; }
+  // Any Gemini problem lets the next step (OpenRouter free) try.
+  if (r.status === 401 || r.status === 403) return { status: 503, body: { error: 'Gemini rejected the API key. Check GEMINI_API_KEY in Netlify.', retry: true } };
+  if (r.status === 429) return { status: 429, body: { error: 'Gemini free limit reached for now.', retry: true } };
+  if (!r.ok) return { status: 502, body: { error: 'Gemini HTTP ' + r.status + '. Check GEMINI_MODEL.', retry: true } };
+  let j;
+  try { j = await r.json(); } catch (e) { return { status: 502, body: { error: 'Gemini sent an unreadable reply.', retry: true } }; }
+  const parts = (((j.candidates || [])[0] || {}).content || {}).parts || [];
+  const o = extract(parts.map(p => p.text || '').join(''));
+  const replies = clean(o && o.replies);
+  if (!replies.length) return { status: 502, body: { error: 'Gemini gave an unusable answer.', retry: true } };
+  return { status: 200, body: { replies, model: 'gemini:' + model } };
+}
+
+async function callOpenRouter(model, prompt, ms) {
+  let r;
+  try {
+    r = await post('https://openrouter.ai/api/v1/chat/completions',
+      { 'content-type': 'application/json', authorization: 'Bearer ' + process.env.OPENROUTER_API_KEY, 'x-title': 'Editz AI Team' },
+      { model, messages: [{ role: 'user', content: prompt }], temperature: 0.7, max_tokens: 600 }, ms);
+  } catch (e) { return { status: 502, body: { error: 'The free model was too slow or unreachable.', retry: true } }; }
   if (r.status === 401 || r.status === 403) return { status: 503, body: { error: 'OpenRouter rejected the API key. Check OPENROUTER_API_KEY in Netlify.', retry: false } };
   if (r.status === 402) return { status: 503, body: { error: 'OpenRouter blocked the request (account balance). Free models stay blocked while the balance is negative.', retry: false } };
   if (r.status === 404) return { status: 503, body: { error: 'No free endpoint matches your OpenRouter privacy settings. Allow free models in your OpenRouter privacy settings.', retry: false } };
-  if (r.status === 429) return { status: 429, body: { error: 'Free-model rate limit reached (20 per minute, and a daily cap). Wait and try again.', retry: attempt < 1 } };
+  if (r.status === 429) return { status: 429, body: { error: 'Free-model rate limit reached (20 per minute, and a daily cap). Wait and try again.', retry: false } };
   if (!r.ok) return { status: 502, body: { error: 'OpenRouter HTTP ' + r.status, retry: true } };
   let j;
   try { j = await r.json(); } catch (e) { return { status: 502, body: { error: 'OpenRouter sent an unreadable reply.', retry: true } }; }
-  const content = (((j.choices || [])[0] || {}).message || {}).content;
-  const o = extract(content);
-  const replies = o && Array.isArray(o.replies) ? o.replies.filter(x => x && typeof x.agent === 'string' && typeof x.text === 'string' && x.text.trim()) : [];
+  const o = extract((((j.choices || [])[0] || {}).message || {}).content);
+  const replies = clean(o && o.replies);
   if (!replies.length) return { status: 502, body: { error: 'The free model gave an unusable answer.', retry: true } };
   return { status: 200, body: { replies, model: String(j.model || model) } };
+}
+
+// Step order: Gemini (if its key exists) > openrouter/free > explicit free models (price exactly zero).
+async function attemptOnce(attempt, prompt, ms) {
+  const steps = [];
+  if (process.env.GEMINI_API_KEY) steps.push({ kind: 'gemini' });
+  if (process.env.OPENROUTER_API_KEY) steps.push({ kind: 'or', model: 'openrouter/free' });
+  let step = steps[attempt];
+  if (!step && process.env.OPENROUTER_API_KEY) {
+    const list = await freeModels();
+    const m = list[attempt - steps.length];
+    if (m) step = { kind: 'or', model: m.id };
+  }
+  if (!step) return { status: 502, body: { error: 'No other AI option is available right now.', retry: false } };
+  return step.kind === 'gemini' ? callGemini(prompt, ms) : callOpenRouter(step.model, prompt, ms);
 }
 
 exports.handler = async (event) => {
@@ -91,8 +121,7 @@ exports.handler = async (event) => {
   const auth = authed(event);
   if (auth === 'missing') return out(503, { error: 'APP_PASSCODE is not set on the server.' });
   if (auth !== 'ok') return out(401, { error: 'Wrong passcode' });
-  const key = process.env.OPENROUTER_API_KEY;
-  if (!key) return out(503, { error: 'OPENROUTER_API_KEY is not set on the server.' });
+  if (!process.env.GEMINI_API_KEY && !process.env.OPENROUTER_API_KEY) return out(503, { error: 'No AI key is set. Add GEMINI_API_KEY or OPENROUTER_API_KEY in Netlify.' });
 
   let prompt = '', explicit = false, attempt = 0;
   try {
@@ -102,14 +131,15 @@ exports.handler = async (event) => {
   } catch (e) { return out(400, { error: 'Bad JSON' }); }
   if (!prompt || prompt.length > 12000) return out(400, { error: 'Prompt missing or too long' });
 
-  if (explicit) { // newer page: it retries by itself, one model per call
-    const res = await attemptOnce(attempt, prompt, key, Math.max(3000, 9000 - (Date.now() - t0)));
+  if (explicit) { // newer page: it retries by itself, one step per call
+    const res = await attemptOnce(attempt, prompt, Math.max(3000, 9000 - (Date.now() - t0)));
     return out(res.status, res.body);
   }
-  // older page (no attempt number): the server falls back by itself, at most two free tries
-  let res = await attemptOnce(0, prompt, key, 4500);
+  // older page (no attempt number): the server falls back by itself, at most two tries
+  let res = await attemptOnce(0, prompt, 4500);
   if (res.status !== 200 && res.body.retry && 9000 - (Date.now() - t0) >= 2500) {
-    res = await attemptOnce(1, prompt, key, 9000 - (Date.now() - t0));
+    res = await attemptOnce(1, prompt, 9000 - (Date.now() - t0));
   }
   return out(res.status, res.body);
 };
+            
