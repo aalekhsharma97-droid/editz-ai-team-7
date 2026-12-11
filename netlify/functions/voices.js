@@ -15,20 +15,24 @@ exports.handler = async (event) => {
   if (auth === 'missing') return out(503, { error: 'APP_PASSCODE is not set' });
   if (auth !== 'ok') return out(401, { error: 'Wrong passcode' });
   const key = process.env.ELEVENLABS_API_KEY;
-  const res = { gemini: !!process.env.GEMINI_API_KEY, elevenlabs: !!key, voices: [] };
+  const res = { ai: !!(process.env.GEMINI_API_KEY || process.env.OPENROUTER_API_KEY), gemini: !!(process.env.GEMINI_API_KEY || process.env.OPENROUTER_API_KEY), elevenlabs: !!key, voices: [], defaults: [] };
   if (key) {
     try {
       const r = await fetch('https://api.elevenlabs.io/v1/voices', { headers: { 'xi-api-key': key } });
       if (r.ok) {
-        const all = ((await r.json()).voices || []).map(v => ({ voice_id: v.voice_id, name: v.name }));
-        // Optional: ELEVEN_VOICE_IDS = 7 comma-separated voice ids in this order:
-        // Research, Script, Voice, Visual, Editor, DM, Team Leader
-        const pick = (process.env.ELEVEN_VOICE_IDS || '').split(',').map(s => s.trim()).filter(Boolean);
-        res.voices = pick.length
-          ? pick.map((id, i) => ({ voice_id: id, name: (all.find(v => v.voice_id === id) || {}).name || 'Custom voice ' + (i + 1) }))
-          : all.slice(0, 40);
+        // Every voice in your ElevenLabs account, with its descriptive labels (gender, age, accent...).
+        res.voices = ((await r.json()).voices || []).slice(0, 100).map(v => ({
+          voice_id: v.voice_id,
+          name: v.name,
+          labels: { gender: (v.labels || {}).gender, age: (v.labels || {}).age, accent: (v.labels || {}).accent, descriptive: (v.labels || {}).descriptive },
+          category: v.category
+        }));
+        // Optional: ELEVEN_VOICE_IDS = 7 comma-separated voice ids used as the DEFAULT voices in this order:
+        // Research, Script, Voice, Visual, Editor, DM, Team Leader. Choices saved in the app always win.
+        res.defaults = (process.env.ELEVEN_VOICE_IDS || '').split(',').map(x => x.trim());
       } else res.elevenlabsError = r.status;
     } catch (e) { res.elevenlabsError = 'network'; }
   }
   return out(200, res);
 };
+      
